@@ -8,8 +8,9 @@ const end=source.indexOf('// ACD AI — VOICE SESSION ENDPOINTS',begin);
 const part=source.slice(begin,end);
 const names={en:'English',ro:'Romanian',hu:'Hungarian',es:'Spanish',fr:'French',de:'German',it:'Italian',pt:'Portuguese'};
 const build=vm.runInNewContext(part+'; buildVoiceInstructions',{languageName:x=>names[x]});
-const at=source.indexOf('instructions: [\n  buildVoiceInstructions(language),');
-const tail=source.slice(at,source.indexOf('].join("\\n")',at));
+const voiceRoute = source.slice(source.indexOf('app.post("/voice/session"'));
+const providerInstructions = voiceRoute.match(/instructions:\s*([\s\S]+?),\n\s*audio: \{/u)?.[1];
+const privateAttribution = /(?:application developer|was developed by|the user's name is|fixed Italian pronunciation|Italian-style IPA)/iu;
 for(const [code,name] of Object.entries(names)) {
  test('one canonical English brand definition with '+name+' surroundings',()=>{
   const text=build(code);
@@ -18,12 +19,28 @@ for(const [code,name] of Object.entries(names)) {
   assert.ok(text.includes('Use '+name+' only as the default for the opening greeting'));
   assert.ok(text.includes('immediately return to Romanian'));
   assert.ok(!text.includes('Ei Si Di Ei Ai'));
-  assert.ok(!tail.includes('Romanian pronunciation guide'));
+  assert.ok(providerInstructions);
+  const outbound = vm.runInNewContext(providerInstructions, {buildVoiceInstructions: build, language: code});
+  assert.equal(privateAttribution.test(outbound), false);
+  assert.equal((outbound.match(/Ay-See-Dee Ay-Eye/g)||[]).length,1);
+  assert.equal(outbound.includes('Romanian pronunciation guide'),false);
  });
 }
-test('preserves developer rule and unrelated voice tooling policy',()=>{
- assert.ok(tail.includes('/tʃiˈprjan pop/'));
- assert.ok(build('ro').includes('get_local_datetime'));
- assert.ok(build('ro').includes('Do not claim to be human'));
- assert.ok(tail.includes('ACD AI — GLOBAL IDENTITY AND PRONUNCIATION RULES'));
+test('Voice provider prompt preserves unrelated voice tooling and language policy',()=>{
+ assert.ok(providerInstructions);
+ const outbound = vm.runInNewContext(providerInstructions, {buildVoiceInstructions: build, language: 'ro'});
+ assert.ok(outbound.includes('get_local_datetime'));
+ assert.ok(outbound.includes('Do not claim to be human'));
+ assert.ok(outbound.includes('latest clear spoken turn'));
+});
+
+test('decision chat provider paths preserve the assistant identity without personal attribution',()=>{
+ const chatRoute = source.slice(source.indexOf('app.post("/decision-chat"'),source.indexOf('app.post("/voice/session"'));
+ const systemPrompt = chatRoute.match(/const systemPrompt = ([\s\S]+?);\n/u)?.[1];
+ assert.ok(systemPrompt);
+ const outbound = vm.runInNewContext(systemPrompt);
+ assert.equal(privateAttribution.test(outbound), false);
+ assert.ok(outbound.includes('Your permanent assistant identity is ACD AI'));
+ assert.match(chatRoute,/client\.responses\.create\(\{[\s\S]*?instructions:\s*systemPrompt/u);
+ assert.match(chatRoute,/client\.chat\.completions\.create\(\{[\s\S]*?content:\s*systemPrompt/u);
 });
