@@ -14,6 +14,7 @@ function fixture(project = "acd-ai-community-staging", {
   const handlers = new Map();
   const providerCalls = [];
   const voiceTools = [];
+  const redirectPolicies = [];
   const stateKey = (projectId, uid, scope) => JSON.stringify([projectId, uid, scope]);
 
   const db = {
@@ -83,6 +84,7 @@ function fixture(project = "acd-ai-community-staging", {
     cors: () => () => {},
     dotenv: { config() {} },
     openai: class {
+      constructor(options) { redirectPolicies.push(options.fetchOptions?.redirect); }
       chat = { completions: { create: provider } };
       responses = { create: () => {
         providerCalls.push("decisionWebSearch");
@@ -103,6 +105,7 @@ function fixture(project = "acd-ai-community-staging", {
     AbortSignal,
     console: { log() {}, error() {} },
     fetch: async (url, options) => {
+      redirectPolicies.push(options.redirect);
       if (url === "https://api.openai.com/v1/realtime/client_secrets") {
         providerCalls.push("voiceRealtime");
         voiceTools.push(JSON.parse(options.body).session.tools.map((tool) => tool.name));
@@ -147,7 +150,7 @@ function fixture(project = "acd-ai-community-staging", {
     await handler(req, res);
     return res;
   }
-  return { send, providerCalls, consent, liveTokens, voiceTools };
+  return { send, providerCalls, consent, liveTokens, voiceTools, redirectPolicies };
 }
 
 test("Analyze cannot send its options to a provider without a current grant", async () => {
@@ -224,6 +227,22 @@ test("Decision Chat requires its own permission and live search separately requi
     { witness: { decisionChat: 1, decisionWebSearch: 1 } });
   assert.equal(search.statusCode, 200);
   assert.deepEqual(api.providerCalls, ["chat", "decisionWebSearch"]);
+});
+
+test("provider transports refuse redirects for consent-bound requests", async () => {
+  const api = fixture();
+  await change(api, "voiceRealtime", true);
+  await change(api, "voiceWebSearch", true);
+  const options = { witness: { voiceRealtime: 1, voiceWebSearch: 1 } };
+  const created = await api.send("POST", "/voice/session", { language: "ro" }, options);
+  assert.equal(created.statusCode, 200);
+  const tool = await api.send("POST", "/voice/live-tool", {
+    tool: "get_live_weather",
+    arguments: { location: "fixture" },
+    live_session_token: created.body.live_session_token,
+  }, options);
+  assert.equal(tool.statusCode, 200);
+  assert.deepEqual(api.redirectPolicies, ["error", "error", "error"]);
 });
 
 test("Voice Realtime grants cannot imply live tools or revive an old token after consent changes", async () => {

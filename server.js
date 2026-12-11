@@ -90,6 +90,7 @@ app.use(express.json({ limit: "1mb" }));
 const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
   maxRetries: 0,
+  fetchOptions: { redirect: "error" },
 });
 
 const PORT = process.env.PORT || 3000;
@@ -983,7 +984,7 @@ function requestMeta(req) {
 }
 
 async function fetchOpenAiJson(url, options) {
-  const response = await fetch(url, options);
+  const response = await fetch(url, { ...options, redirect: "error" });
   return {
     ok: response.ok,
     status: response.status,
