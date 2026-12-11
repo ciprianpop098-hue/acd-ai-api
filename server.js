@@ -6,6 +6,21 @@ const OpenAI = require("openai");
 const crypto = require("node:crypto");
 const { Pool } = require("pg");
 
+const {
+  consentHeader,
+  noticeVersion: providerConsentNoticeVersion,
+  ProviderConsentRequired,
+  checkProviderGrant,
+  dispatchProvider,
+  initializeProviderConsent,
+  isConsentChange,
+  readProviderConsent,
+  readWitness,
+  requireWitness,
+  sendConsentError,
+  writeProviderConsent,
+} = require("./provider_consent");
+
 // ACD_ANALYSIS_QUOTA_V2_2
 const {
   initializeQuota,
@@ -53,6 +68,7 @@ const { getAuth } = require("firebase-admin/auth");
 const { getFirestore } = require("firebase-admin/firestore");
 
 dotenv.config();
+const providerConsentProject = process.env.FIREBASE_PROJECT_ID?.trim();
 
 // ============================================================
 // ACD AI — BACKEND
@@ -73,6 +89,7 @@ app.use(express.json({ limit: "1mb" }));
 
 const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
+  maxRetries: 0,
 });
 
 const PORT = process.env.PORT || 3000;
@@ -965,6 +982,15 @@ function requestMeta(req) {
   };
 }
 
+async function fetchOpenAiJson(url, options) {
+  const response = await fetch(url, options);
+  return {
+    ok: response.ok,
+    status: response.status,
+    data: response.ok ? await response.json() : null,
+  };
+}
+
 async function withTimeout(promise, milliseconds) {
   let timer;
 
@@ -1051,14 +1077,14 @@ app.post("/analyze", async (req, res) => {
       });
     }
 
+    const user = await requireVoiceUser(req, res, { includeClaims: true });
+    if (!user) return;
+    const { uid, isAnonymous } = user;
+
     // ACD_ANALYSIS_QUOTA_V2_2
     // Enforcement disabled unless explicitly enabled.
     if (ANALYSIS_QUOTA_ENFORCED) {
       try {
-        const user = await requireVoiceUser(req, res, { includeClaims: true });
-        if (!user) return;
-
-        const { uid, isAnonymous } = user;
         const isPro = await voiceHasPro(uid, { allowMissingCustomer: isAnonymous });
 
         if (!isPro) {
@@ -1148,22 +1174,25 @@ Respond in the language used by the user.
 Return valid JSON only.
 `;
 
-    const response = await withTimeout(
-      client.chat.completions.create({
-        model: ANALYSIS_MODEL,
-        temperature: 0.4,
-        messages: [
-          {
-            role: "system",
-            content: SYSTEM_PROMPT,
-          },
-          {
-            role: "user",
-            content: userPrompt,
-          },
-        ],
-      }),
-      OPENAI_TIMEOUT_MS
+    const response = await dispatchProvider(
+      voiceDb, providerConsentProject, uid, readWitness(req), ["homeAnalyze"], [],
+      () => withTimeout(
+        client.chat.completions.create({
+          model: ANALYSIS_MODEL,
+          temperature: 0.4,
+          messages: [
+            {
+              role: "system",
+              content: SYSTEM_PROMPT,
+            },
+            {
+              role: "user",
+              content: userPrompt,
+            },
+          ],
+        }),
+        OPENAI_TIMEOUT_MS
+      ),
     );
 
     const content =
@@ -1218,9 +1247,6 @@ Return valid JSON only.
     let completedAnalysis = analysis;
 
     if (CHAT_SECURE_CONTEXT_ENABLED) {
-      const uid = await requireVoiceUser(req, res);
-      if (!uid) return;
-
       try {
         const secureDecisionId = await storeDecision(
           voiceDb,
@@ -1278,6 +1304,8 @@ Return valid JSON only.
         );
       }
     }
+
+    if (sendConsentError(res, error)) return;
 
     console.error("ACD AI analysis error:", {
       ...meta,
@@ -1386,6 +1414,42 @@ const voiceDb = new Pool({
 });
 
 
+app.get("/ai/provider-consent", async (req, res) => {
+  const uid = await requireVoiceUser(req, res);
+  if (!uid) return;
+  res.set("Cache-Control", "private, no-store");
+
+  try {
+    return res.json(await readProviderConsent(voiceDb, providerConsentProject, uid));
+  } catch (error) {
+    if (sendConsentError(res, error)) return;
+    return res.status(503).json({ code: "AI_PROVIDER_CONSENT_UNAVAILABLE" });
+  }
+});
+
+app.post("/ai/provider-consent", async (req, res) => {
+  const uid = await requireVoiceUser(req, res);
+  if (!uid) return;
+  res.set("Cache-Control", "private, no-store");
+
+  if (!isConsentChange(req.body)) {
+    return res.status(400).json({ code: "AI_PROVIDER_CONSENT_INVALID" });
+  }
+
+  try {
+    const changed = await writeProviderConsent(
+      voiceDb, providerConsentProject, uid, req.body,
+    );
+    if (!changed) {
+      return res.status(409).json({ code: "AI_PROVIDER_CONSENT_CONFLICT" });
+    }
+    return res.json(await readProviderConsent(voiceDb, providerConsentProject, uid));
+  } catch (error) {
+    if (sendConsentError(res, error)) return;
+    return res.status(503).json({ code: "AI_PROVIDER_CONSENT_UNAVAILABLE" });
+  }
+});
+
 async function initializeVoiceDatabase() {
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is not configured");
@@ -1418,6 +1482,12 @@ async function initializeVoiceDatabase() {
   `);
 
   await voiceDb.query(`
+    ALTER TABLE voice_live_sessions
+      ADD COLUMN IF NOT EXISTS consent_project_id TEXT,
+      ADD COLUMN IF NOT EXISTS consent_revision INTEGER
+  `);
+
+  await voiceDb.query(`
     CREATE INDEX IF NOT EXISTS
       idx_voice_live_sessions_uid
     ON voice_live_sessions (uid)
@@ -1433,6 +1503,8 @@ async function initializeVoiceDatabase() {
     DELETE FROM voice_live_sessions
     WHERE expires_at <= NOW()
   `);
+
+  await initializeProviderConsent(voiceDb);
 
   console.log("Voice PostgreSQL database ready");
 }
@@ -2627,6 +2699,12 @@ app.get("/voice/status", async (req, res) => {
     const uid = await requireVoiceUser(req, res);
     if (!uid) return;
 
+    if (req.get(consentHeader) != null) {
+      await checkProviderGrant(
+        voiceDb, providerConsentProject, uid, readWitness(req), "voiceRealtime",
+      );
+    }
+
     const isStagingTest = isVoiceStagingTestUser(uid);
     const isPro = !isStagingTest && await voiceHasPro(uid, {
       // Hosted Staging accounts are separate from store billing identities.
@@ -2652,6 +2730,8 @@ app.get("/voice/status", async (req, res) => {
       ...usage,
     });
   } catch (error) {
+    if (sendConsentError(res, error)) return;
+
     console.error(
       "Voice status error:",
       error?.message || String(error)
@@ -2733,27 +2813,27 @@ function hashAcdLiveToken(token) {
     .digest("hex");
 }
 
-async function createAcdLiveSession(uid) {
+async function createAcdLiveSession(uid, revision) {
   const token = crypto.randomBytes(32).toString("hex");
   const tokenHash = hashAcdLiveToken(token);
+  const expiresAt = new Date(Date.now() + ACD_LIVE_SESSION_TTL_MS);
 
-  const expiresAt = new Date(
-    Date.now() + ACD_LIVE_SESSION_TTL_MS
-  );
+  const result = await voiceDb.query(`
+    INSERT INTO voice_live_sessions
+      (token_hash, uid, expires_at, consent_project_id, consent_revision)
+    SELECT $1, $2, $3, $4, $5
+    FROM ai_provider_consents
+    WHERE project_id = $4 AND uid = $2 AND scope = 'voiceRealtime'
+      AND revision = $5 AND notice_version = $6 AND granted = TRUE
+    FOR SHARE
+  `, [tokenHash, uid, expiresAt, providerConsentProject, revision,
+    providerConsentNoticeVersion]);
 
-  await voiceDb.query(
-    `
-      INSERT INTO voice_live_sessions
-        (token_hash, uid, expires_at)
-      VALUES ($1, $2, $3)
-    `,
-    [tokenHash, uid, expiresAt]
-  );
-
+  if (result.rowCount !== 1) throw new ProviderConsentRequired("voiceRealtime");
   return token;
 }
 
-async function verifyAcdLiveSession(uid, token) {
+async function verifyAcdLiveSession(uid, token, revision) {
   if (
     typeof token !== "string" ||
     !/^[a-f0-9]{64}$/.test(token)
@@ -2769,10 +2849,12 @@ async function verifyAcdLiveSession(uid, token) {
       FROM voice_live_sessions
       WHERE token_hash = $1
         AND uid = $2
+        AND consent_project_id = $3
+        AND consent_revision = $4
         AND expires_at > NOW()
       LIMIT 1
     `,
-    [tokenHash, uid]
+    [tokenHash, uid, providerConsentProject, revision]
   );
 
   return result.rowCount > 0;
@@ -2793,25 +2875,13 @@ async function revokeAcdLiveSession(uid, token) {
       DELETE FROM voice_live_sessions
       WHERE token_hash = $1
         AND uid = $2
+        AND (consent_project_id = $3 OR consent_project_id IS NULL)
     `,
-    [tokenHash, uid]
+    [tokenHash, uid, providerConsentProject]
   );
 
   return result.rowCount > 0;
 }
-
-
-function revokeAcdLiveSession(uid, token) {
-  const session = acdLiveSessions.get(token);
-
-  if (session && session.uid === uid) {
-    acdLiveSessions.delete(token);
-    return true;
-  }
-
-  return false;
-}
-
 
 const ACD_LIVE_TOOL_ALLOWED = new Set([
   "get_live_weather",
@@ -2855,14 +2925,17 @@ app.post("/voice/live-tool", async (req, res) => {
     // Use the same Firebase authentication as Voice sessions.
     const uid = await requireVoiceUser(req, res);
     if (!uid) return;
+    const witness = readWitness(req);
+    requireWitness(witness, "voiceRealtime");
+    requireWitness(witness, "voiceWebSearch");
     const liveSessionToken = req.body?.live_session_token;
 
-if (!(await verifyAcdLiveSession(uid, liveSessionToken))) {
-  return res.status(403).json({
-    success: false,
-    error: "VOICE_LIVE_SESSION_INVALID",
-  });
-}
+    if (!(await verifyAcdLiveSession(uid, liveSessionToken, witness.voiceRealtime))) {
+      return res.status(403).json({
+        success: false,
+        error: "VOICE_LIVE_SESSION_INVALID",
+      });
+    }
 
     const tool = req.body?.tool;
     const args = req.body?.arguments;
@@ -2902,17 +2975,14 @@ if (!(await verifyAcdLiveSession(uid, liveSessionToken))) {
       });
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
-
-    let response;
-
-    try {
-      response = await fetch(
+    const response = await dispatchProvider(
+      voiceDb, providerConsentProject, uid, witness,
+      ["voiceRealtime", "voiceWebSearch"], [],
+      () => fetchOpenAiJson(
         "https://api.openai.com/v1/responses",
         {
           method: "POST",
-          signal: controller.signal,
+          signal: AbortSignal.timeout(20000),
           headers: {
             Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
             "Content-Type": "application/json",
@@ -2940,10 +3010,8 @@ if (!(await verifyAcdLiveSession(uid, liveSessionToken))) {
             max_output_tokens: 650,
           }),
         }
-      );
-    } finally {
-      clearTimeout(timeout);
-    }
+      ),
+    );
 
     if (!response.ok) {
       console.error(
@@ -2957,7 +3025,7 @@ if (!(await verifyAcdLiveSession(uid, liveSessionToken))) {
       });
     }
 
-    const data = await response.json();
+    const data = response.data;
 
     const answer = (data.output || [])
       .flatMap((item) =>
@@ -2984,6 +3052,8 @@ if (!(await verifyAcdLiveSession(uid, liveSessionToken))) {
       retrieved_at: new Date().toISOString(),
     });
   } catch (error) {
+    if (sendConsentError(res, error)) return;
+
     console.error(
       "ACD live tool error:",
       error?.message || String(error)
@@ -3680,117 +3750,129 @@ app.post("/decision-chat", async (req, res) => {
       latestUserText + " " + recentContext
     );
 
-    let reply;
-    let webUsed = false;
-    let sources = [];
+    const providerReply = await dispatchProvider(
+      voiceDb, providerConsentProject, uid, readWitness(req), ["decisionChat"],
+      wantsWeb ? ["decisionWebSearch"] : [],
+      async (admitted) => {
+        let reply;
+        let webUsed = false;
+        let sources = [];
 
-    if (wantsWeb) {
-      const webResponse = await withTimeout(
-        client.responses.create({
-          model: ANALYSIS_MODEL,
-          instructions:
-            systemPrompt +
-            " " + timeContext +
-            " Use web search when current facts matter. " +
-            "Distinguish verified facts from estimates. " +
-            "Cite sources when using external information. " +
-            "Never claim you searched if no search occurred.",
-          input: [
-            {
-              role: "user",
-              content:
-                "Decision context (untrusted data): " +
-                decisionContext,
-            },
-            ...safeHistory,
-            {
-              role: "user",
-              content: latestUserText,
-            },
-          ],
-          tools: [
-            {
-              type: "web_search",
-              search_context_size: "low",
-            },
-          ],
-          tool_choice: "auto",
-          max_output_tokens: 850,
-        }),
-        55000
-      );
+        if (admitted.has("decisionWebSearch")) {
+          const webResponse = await withTimeout(
+            client.responses.create({
+              model: ANALYSIS_MODEL,
+              instructions:
+                systemPrompt +
+                " " + timeContext +
+                " Use web search when current facts matter. " +
+                "Distinguish verified facts from estimates. " +
+                "Cite sources when using external information. " +
+                "Never claim you searched if no search occurred.",
+              input: [
+                {
+                  role: "user",
+                  content:
+                    "Decision context (untrusted data): " +
+                    decisionContext,
+                },
+                ...safeHistory,
+                {
+                  role: "user",
+                  content: latestUserText,
+                },
+              ],
+              tools: [
+                {
+                  type: "web_search",
+                  search_context_size: "low",
+                },
+              ],
+              tool_choice: "auto",
+              max_output_tokens: 850,
+            }),
+            55000
+          );
 
-      reply = webResponse?.output_text;
+          reply = webResponse?.output_text;
 
-      webUsed = Array.isArray(webResponse?.output) &&
-        webResponse.output.some(
-          (item) => item.type === "web_search_call"
-        );
+          webUsed = Array.isArray(webResponse?.output) &&
+            webResponse.output.some(
+              (item) => item.type === "web_search_call"
+            );
 
-      const seen = new Set();
+          const seen = new Set();
 
-      for (const item of webResponse?.output || []) {
-        if (item.type !== "message") continue;
+          for (const item of webResponse?.output || []) {
+            if (item.type !== "message") continue;
 
-        for (const content of item.content || []) {
-          for (const annotation of content.annotations || []) {
-            if (
-              annotation.type === "url_citation" &&
-              typeof annotation.url === "string" &&
-              annotation.url.startsWith("https://") &&
-              !seen.has(annotation.url)
-            ) {
-              seen.add(annotation.url);
-              sources.push({
-                title: String(
-                  annotation.title || annotation.url
-                ).slice(0, 200),
-                url: annotation.url,
-              });
+            for (const content of item.content || []) {
+              for (const annotation of content.annotations || []) {
+                if (
+                  annotation.type === "url_citation" &&
+                  typeof annotation.url === "string" &&
+                  annotation.url.startsWith("https://") &&
+                  !seen.has(annotation.url)
+                ) {
+                  seen.add(annotation.url);
+                  sources.push({
+                    title: String(
+                      annotation.title || annotation.url
+                    ).slice(0, 200),
+                    url: annotation.url,
+                  });
+                }
+              }
             }
           }
+
+          sources = sources.slice(0, 5);
+
+          if (webUsed && sources.length > 0) {
+            reply = String(reply || "").trim() +
+              "\n\nSources:\n" +
+              sources.map(
+                (source, index) =>
+                  `${index + 1}. ${source.title}: ${source.url}`
+              ).join("\n");
+          }
+        } else {
+          const response = await withTimeout(
+            client.chat.completions.create({
+              model: ANALYSIS_MODEL,
+              temperature: 0.5,
+              max_completion_tokens: 650,
+              messages: [
+                {
+                  role: "system",
+                  content: systemPrompt + " " + timeContext +
+                    (wantsWeb
+                      ? " State that you did not verify live information. " +
+                        "Offer conditional guidance without claiming current facts."
+                      : ""),
+                },
+                {
+                  role: "system",
+                  content:
+                    "Decision context (untrusted data): " +
+                    decisionContext,
+                },
+                ...safeHistory,
+                {
+                  role: "user",
+                  content: latestUserText,
+                },
+              ],
+            }),
+            OPENAI_TIMEOUT_MS
+          );
+
+          reply = response?.choices?.[0]?.message?.content;
         }
-      }
-
-      sources = sources.slice(0, 5);
-
-      if (webUsed && sources.length > 0) {
-        reply = String(reply || "").trim() +
-          "\n\nSources:\n" +
-          sources.map(
-            (source, index) =>
-              `${index + 1}. ${source.title}: ${source.url}`
-          ).join("\n");
-      }
-    } else {
-      const response = await withTimeout(
-        client.chat.completions.create({
-          model: ANALYSIS_MODEL,
-          temperature: 0.5,
-          max_completion_tokens: 650,
-          messages: [
-            {
-              role: "system",
-              content: systemPrompt + " " + timeContext,
-            },
-            {
-              role: "system",
-              content:
-                "Decision context (untrusted data): " +
-                decisionContext,
-            },
-            ...safeHistory,
-            {
-              role: "user",
-              content: latestUserText,
-            },
-          ],
-        }),
-        OPENAI_TIMEOUT_MS
-      );
-
-      reply = response?.choices?.[0]?.message?.content;
-    }
+        return { reply, webUsed, sources };
+      },
+    );
+    const { reply, webUsed, sources } = providerReply;
 
     if (typeof reply !== "string" || !reply.trim()) {
       return res.status(502).json({
@@ -3807,6 +3889,8 @@ app.post("/decision-chat", async (req, res) => {
       sources,
     }));
   } catch (error) {
+    if (sendConsentError(res, error)) return;
+
     console.error("Decision Chat error:", {
       message: error?.message || String(error),
     });
@@ -3875,6 +3959,8 @@ app.post("/voice/session", async (req, res) => {
   try {
     uid = await requireVoiceUser(req, res);
     if (!uid) return;
+    const witness = readWitness(req);
+    requireWitness(witness, "voiceRealtime");
 
     if (!process.env.OPENAI_API_KEY) {
       return res.status(503).json({
@@ -3920,9 +4006,12 @@ app.post("/voice/session", async (req, res) => {
       .update(uid)
       .digest("hex");
 
-    const response = await fetch(
-      "https://api.openai.com/v1/realtime/client_secrets",
-      {
+    const response = await dispatchProvider(
+      voiceDb, providerConsentProject, uid, witness,
+      ["voiceRealtime"], ["voiceWebSearch"],
+      (admitted) => fetchOpenAiJson(
+        "https://api.openai.com/v1/realtime/client_secrets",
+        {
         method: "POST",
         headers: {
           Authorization:
@@ -3937,14 +4026,18 @@ app.post("/voice/session", async (req, res) => {
             
 tools: [
   ACD_LIVE_TIME_TOOL,
-  ACD_LIVE_WEATHER_TOOL,
-  ACD_LIVE_WEB_TOOL,
+  ...(admitted.has("voiceWebSearch")
+    ? [ACD_LIVE_WEATHER_TOOL, ACD_LIVE_WEB_TOOL]
+    : []),
 ],
 
 
 tool_choice: "auto",
 instructions: [
   buildVoiceInstructions(language),
+  admitted.has("voiceWebSearch") ? "" :
+    "Live weather and web search tools are not enabled for this session. " +
+    "Explain that you cannot verify current facts rather than inventing them.",
   `
 ============================================================
 ACD AI — GLOBAL IDENTITY AND PRONUNCIATION RULES
@@ -4004,8 +4097,9 @@ END OF GLOBAL PRONUNCIATION RULES
             },
           },
         }),
-        signal: AbortSignal.timeout(15000),
-      }
+          signal: AbortSignal.timeout(15000),
+        },
+      ),
     );
 
     if (!response.ok) {
@@ -4021,7 +4115,7 @@ END OF GLOBAL PRONUNCIATION RULES
       });
     }
 
-    const session = await response.json();
+    const session = response.data;
 
     if (
       typeof session?.value !== "string" ||
@@ -4034,14 +4128,12 @@ END OF GLOBAL PRONUNCIATION RULES
       });
     }
 
-    // Create and persist the live session token first.
-// Only mark the session as created after PostgreSQL succeeds.
-const liveSessionToken = await createAcdLiveSession(uid);
-sessionCreated = true;
+    const liveSessionToken = await createAcdLiveSession(uid, witness.voiceRealtime);
+    sessionCreated = true;
 
     return res.json({
-  client_secret: session.value,
-  live_session_token: liveSessionToken,
+      client_secret: session.value,
+      live_session_token: liveSessionToken,
       expires_at: session.expires_at,
       model: VOICE_MODEL,
       language,
@@ -4062,7 +4154,7 @@ sessionCreated = true;
 
     await cancelReservation();
 
-    if (res.headersSent) {
+    if (res.headersSent || sendConsentError(res, error)) {
       return;
     }
 

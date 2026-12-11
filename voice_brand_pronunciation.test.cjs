@@ -10,6 +10,7 @@ const names={en:'English',ro:'Romanian',hu:'Hungarian',es:'Spanish',fr:'French',
 const build=vm.runInNewContext(part+'; buildVoiceInstructions',{languageName:x=>names[x]});
 const voiceRoute = source.slice(source.indexOf('app.post("/voice/session"'));
 const providerInstructions = voiceRoute.match(/instructions:\s*([\s\S]+?),\n\s*audio: \{/u)?.[1];
+const admitted = new Set(["voiceWebSearch"]);
 const privateAttribution = /(?:application developer|was developed by|the user's name is|fixed Italian pronunciation|Italian-style IPA)/iu;
 for(const [code,name] of Object.entries(names)) {
  test('one canonical English brand definition with '+name+' surroundings',()=>{
@@ -20,7 +21,7 @@ for(const [code,name] of Object.entries(names)) {
   assert.ok(text.includes('immediately return to Romanian'));
   assert.ok(!text.includes('Ei Si Di Ei Ai'));
   assert.ok(providerInstructions);
-  const outbound = vm.runInNewContext(providerInstructions, {buildVoiceInstructions: build, language: code});
+  const outbound = vm.runInNewContext(providerInstructions, {buildVoiceInstructions: build, language: code, admitted});
   assert.equal(privateAttribution.test(outbound), false);
   assert.equal((outbound.match(/Ay-See-Dee Ay-Eye/g)||[]).length,1);
   assert.equal(outbound.includes('Romanian pronunciation guide'),false);
@@ -28,7 +29,7 @@ for(const [code,name] of Object.entries(names)) {
 }
 test('Voice provider prompt preserves unrelated voice tooling and language policy',()=>{
  assert.ok(providerInstructions);
- const outbound = vm.runInNewContext(providerInstructions, {buildVoiceInstructions: build, language: 'ro'});
+ const outbound = vm.runInNewContext(providerInstructions, {buildVoiceInstructions: build, language: 'ro', admitted});
  assert.ok(outbound.includes('get_local_datetime'));
  assert.ok(outbound.includes('Do not claim to be human'));
  assert.ok(outbound.includes('latest clear spoken turn'));
