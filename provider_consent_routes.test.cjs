@@ -128,7 +128,7 @@ function fixture(project = "acd-ai-community-staging", {
         res.status(401).json({error: "Authentication required"});
         return null;
       }
-      return includeClaims ? {uid, isAnonymous:false} : uid;
+      return includeClaims ? {uid, isAnonymous:uid === "anonymous"} : uid;
     };
     voiceHasPro = async () => true;
   `, context);
@@ -152,6 +152,36 @@ function fixture(project = "acd-ai-community-staging", {
   }
   return { send, providerCalls, consent, liveTokens, voiceTools, redirectPolicies };
 }
+
+test("provider consent routes require the same signed-in account as the app", async () => {
+  const api = fixture();
+  const owner = { uid: "anonymous" };
+  const permission = { scope: "homeAnalyze", granted: true, noticeVersion: 1, expectedRevision: 0 };
+
+  const status = await api.send("GET", "/ai/provider-consent", undefined, owner);
+  const update = await api.send("POST", "/ai/provider-consent", permission, owner);
+
+  assert.equal(status.statusCode, 403);
+  assert.equal(update.statusCode, 403);
+  assert.equal(update.body.code, "AI_PROVIDER_ACCOUNT_REQUIRED");
+  assert.equal(api.consent.size, 0);
+  assert.deepEqual(api.providerCalls, []);
+});
+
+test("provider requests require the original signed-in account", async () => {
+  const api = fixture();
+  for (const [path, body] of [
+    ["/analyze", { optionA: "Synthetic A", optionB: "Synthetic B" }],
+    ["/decision-chat", {}],
+    ["/voice/session", {}],
+    ["/voice/live-tool", {}],
+  ]) {
+    const response = await api.send("POST", path, body, { uid: "anonymous" });
+    assert.equal(response.statusCode, 403, path);
+    assert.equal(response.body.code, "AI_PROVIDER_ACCOUNT_REQUIRED", path);
+  }
+  assert.deepEqual(api.providerCalls, []);
+});
 
 test("Analyze cannot send its options to a provider without a current grant", async () => {
   const api = fixture();

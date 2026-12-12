@@ -1078,15 +1078,14 @@ app.post("/analyze", async (req, res) => {
       });
     }
 
-    const user = await requireVoiceUser(req, res, { includeClaims: true });
-    if (!user) return;
-    const { uid, isAnonymous } = user;
+    const uid = await requireProviderAccount(req, res);
+    if (!uid) return;
 
     // ACD_ANALYSIS_QUOTA_V2_2
     // Enforcement disabled unless explicitly enabled.
     if (ANALYSIS_QUOTA_ENFORCED) {
       try {
-        const isPro = await voiceHasPro(uid, { allowMissingCustomer: isAnonymous });
+        const isPro = await voiceHasPro(uid);
 
         if (!isPro) {
           // ACD_ANALYSIS_REQUEST_ID_V3_2
@@ -1416,7 +1415,7 @@ const voiceDb = new Pool({
 
 
 app.get("/ai/provider-consent", async (req, res) => {
-  const uid = await requireVoiceUser(req, res);
+  const uid = await requireProviderAccount(req, res);
   if (!uid) return;
   res.set("Cache-Control", "private, no-store");
 
@@ -1429,7 +1428,7 @@ app.get("/ai/provider-consent", async (req, res) => {
 });
 
 app.post("/ai/provider-consent", async (req, res) => {
-  const uid = await requireVoiceUser(req, res);
+  const uid = await requireProviderAccount(req, res);
   if (!uid) return;
   res.set("Cache-Control", "private, no-store");
 
@@ -2007,6 +2006,19 @@ async function requireVoiceUser(req, res, { includeClaims = false } = {}) {
 
     return null;
   }
+}
+
+
+async function requireProviderAccount(req, res) {
+  const user = await requireVoiceUser(req, res, { includeClaims: true });
+  if (!user) return null;
+
+  if (user.isAnonymous) {
+    res.status(403).json({ code: "AI_PROVIDER_ACCOUNT_REQUIRED" });
+    return null;
+  }
+
+  return user.uid;
 }
 
 
@@ -2924,7 +2936,7 @@ app.post("/voice/live-end", async (req, res) => {
 app.post("/voice/live-tool", async (req, res) => {
   try {
     // Use the same Firebase authentication as Voice sessions.
-    const uid = await requireVoiceUser(req, res);
+    const uid = await requireProviderAccount(req, res);
     if (!uid) return;
     const witness = readWitness(req);
     requireWitness(witness, "voiceRealtime");
@@ -3289,10 +3301,8 @@ app.post("/decision-chat", async (req, res) => {
   }
 
   try {
-    const user = await requireVoiceUser(req, res, { includeClaims: true });
-    if (!user) return;
-
-    const { uid, isAnonymous } = user;
+    const uid = await requireProviderAccount(req, res);
+    if (!uid) return;
     const body = req.body || {};
     let owned;
 
@@ -3301,7 +3311,6 @@ app.post("/decision-chat", async (req, res) => {
       COMMUNITY_POLL_CHAT_START_ENABLED &&
       CHAT_SECURE_CONTEXT_ENABLED &&
       FREE_DECISION_CHAT_ENABLED &&
-      !isAnonymous &&
       body.secureDecisionId
     ) {
       owned = await getOwnedDecision(voiceDb, uid, body.secureDecisionId);
@@ -3958,7 +3967,7 @@ app.post("/voice/session", async (req, res) => {
   }
 
   try {
-    uid = await requireVoiceUser(req, res);
+    uid = await requireProviderAccount(req, res);
     if (!uid) return;
     const witness = readWitness(req);
     requireWitness(witness, "voiceRealtime");
